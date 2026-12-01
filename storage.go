@@ -69,7 +69,7 @@ func (s *MemoryStorage[T]) AddWithoutRequeue(item T) {
 func (s *MemoryStorage[T]) Get(key resource.ObjectKey) (T, bool) {
 	entry, _ := s.getEntry(key)
 
-	return entry.item.DeepCopy(), entry.state != CacheMiss
+	return entry.item, entry.state != CacheMiss
 }
 
 // Lookup returns the snapshot and its local cache state.
@@ -110,7 +110,7 @@ func (s *MemoryStorage[T]) Update(item T) error {
 		return AlreadyUpdated
 	}
 
-	curr.item.IncGeneration()
+	item.IncGeneration()
 	curr.item = item
 
 	s.storeEntry(curr, true)
@@ -168,6 +168,7 @@ func (s *MemoryStorage[T]) getEntry(key resource.ObjectKey) (storageEntry[T], bo
 func (s *MemoryStorage[T]) storeEntry(entry storageEntry[T], enqueue bool) {
 	s.sequence++
 	entry.revision = s.sequence
+	entry.item = entry.item.DeepCopy()
 
 	s.objects[entry.item.GetName()] = entry
 	if enqueue {
@@ -209,7 +210,7 @@ func (s *MemoryStorage[T]) applyRead(
 	}
 
 	if found {
-		s.storeEntry(storageEntry[T]{item: item.DeepCopy(), state: CacheHit}, enqueue)
+		s.storeEntry(storageEntry[T]{item: item, state: CacheHit}, enqueue)
 	} else {
 		s.deleteEntry(key)
 	}
@@ -244,7 +245,7 @@ func (s *MemoryStorage[T]) applyWrite(item T, revision uint64, enqueue bool) boo
 		return false
 	}
 
-	s.storeEntry(storageEntry[T]{item: item.DeepCopy(), state: CacheHit}, enqueue)
+	s.storeEntry(storageEntry[T]{item: item, state: CacheHit}, enqueue)
 	return true
 }
 
