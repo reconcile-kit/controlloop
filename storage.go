@@ -69,7 +69,7 @@ func (s *MemoryStorage[T]) AddWithoutRequeue(item T) {
 func (s *MemoryStorage[T]) Get(key resource.ObjectKey) (T, bool) {
 	entry, _ := s.getEntry(key)
 
-	return entry.item, entry.state != CacheMiss
+	return entry.item.DeepCopy(), entry.state != CacheMiss
 }
 
 // Lookup returns the snapshot and its local cache state.
