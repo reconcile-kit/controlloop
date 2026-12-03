@@ -139,8 +139,8 @@ func (s *StorageController[T]) getRefreshedObjectWithEnqueue(
 }
 
 func (s *StorageController[T]) owns(item T) bool {
-	owner, ok := any(item).(interface{ GetShardID() string })
-	return !ok || owner.GetShardID() == "" || owner.GetShardID() == s.shardID
+	shardID := item.GetShardID()
+	return shardID == "" || shardID == s.shardID
 }
 
 func (s *StorageController[T]) GetGroupKind() resource.GroupKind {
@@ -156,7 +156,7 @@ func (s *StorageController[T]) Create(ctx context.Context, item T) error {
 		return fmt.Errorf("cannot create resource: %w", s.refreshOnConflict(ctx, item, err))
 	}
 
-	if s.memoryStorage.applyWrite(item, revision, true) {
+	if s.memoryStorage.applyWriteWithEnqueue(item, revision, true) {
 		return nil
 	}
 	return s.refreshAfterWrite(ctx, item)
@@ -208,7 +208,7 @@ func (s *StorageController[T]) update(ctx context.Context, item T, send func(con
 	if mayDelete && item.GetDeletionTimestamp() != "" {
 		return s.refreshAfterWrite(ctx, item)
 	}
-	if s.memoryStorage.applyWrite(item, revision, false) {
+	if s.memoryStorage.applyWriteWithEnqueue(item, revision, false) {
 		return nil
 	}
 	return s.refreshAfterWrite(ctx, item)
@@ -236,7 +236,7 @@ func (s *StorageController[T]) refreshOnConflict(ctx context.Context, item T, er
 	//	PUT A -> 409 -> GET B -> enqueue B
 	s.memoryStorage.requestEntryRefresh(key)
 	_, _, refreshErr := s.getRefreshedObjectWithEnqueue(ctx, key, func(current T) bool {
-		return expectedID == 0 || getObjectID(current) != expectedID
+		return current.GetObjectID() != expectedID
 	})
 	return errors.Join(err, refreshErr)
 }

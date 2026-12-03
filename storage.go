@@ -55,14 +55,16 @@ func (s *MemoryStorage[T]) Add(item T) {
 	s.m.Lock()
 	defer s.m.Unlock()
 
-	s.storeEntry(storageEntry[T]{item: item, state: CacheHit}, true)
+	entry := storageEntry[T]{item: item, state: CacheHit}
+	s.storeEntryWithEnqueue(entry, true)
 }
 
 func (s *MemoryStorage[T]) AddWithoutRequeue(item T) {
 	s.m.Lock()
 	defer s.m.Unlock()
 
-	s.storeEntry(storageEntry[T]{item: item, state: CacheHit}, false)
+	entry := storageEntry[T]{item: item, state: CacheHit}
+	s.storeEntryWithEnqueue(entry, false)
 }
 
 // Get returns a copy of the last stored snapshot, including one awaiting refresh.
@@ -113,7 +115,7 @@ func (s *MemoryStorage[T]) Update(item T) error {
 	item.IncGeneration()
 	curr.item = item
 
-	s.storeEntry(curr, true)
+	s.storeEntryWithEnqueue(curr, true)
 
 	return nil
 }
@@ -134,7 +136,7 @@ func (s *MemoryStorage[T]) UpdateWithoutRequeue(item T) error {
 	item.IncGeneration()
 	curr.item = item
 
-	s.storeEntry(curr, false)
+	s.storeEntryWithEnqueue(curr, false)
 	return nil
 }
 
@@ -165,13 +167,13 @@ func (s *MemoryStorage[T]) getEntry(key resource.ObjectKey) (storageEntry[T], bo
 	return entry, tracked
 }
 
-func (s *MemoryStorage[T]) storeEntry(entry storageEntry[T], enqueue bool) {
+func (s *MemoryStorage[T]) storeEntryWithEnqueue(entry storageEntry[T], needEnqueue bool) {
 	s.sequence++
 	entry.revision = s.sequence
 	entry.item = entry.item.DeepCopy()
 
 	s.objects[entry.item.GetName()] = entry
-	if enqueue {
+	if needEnqueue {
 		s.Queue.add(entry.item)
 	}
 }
@@ -195,8 +197,7 @@ func (s *MemoryStorage[T]) applyReadWithEnqueue(
 	key resource.ObjectKey,
 	revision uint64,
 	item T,
-	found bool,
-	enqueue bool,
+	found, needEnqueue bool,
 ) bool {
 	s.m.Lock()
 	defer s.m.Unlock()
@@ -210,7 +211,8 @@ func (s *MemoryStorage[T]) applyReadWithEnqueue(
 	}
 
 	if found {
-		s.storeEntry(storageEntry[T]{item: item, state: CacheHit}, enqueue)
+		entry := storageEntry[T]{item: item, state: CacheHit}
+		s.storeEntryWithEnqueue(entry, needEnqueue)
 		return true
 	}
 
@@ -218,12 +220,12 @@ func (s *MemoryStorage[T]) applyReadWithEnqueue(
 	return true
 }
 
-// applyWrite preserves a newer snapshot already delivered by the informer.
+// applyWriteWithEnqueue preserves a newer snapshot already delivered by the informer.
 // An absent key can be filled only if no deletion overlapped the request.
 //
 //	cache A/v2 <- delayed PUT A/v1 -> keep A/v2
 //	PUT A starts -> delete A -> response A -> retry GET
-func (s *MemoryStorage[T]) applyWrite(item T, revision uint64, enqueue bool) bool {
+func (s *MemoryStorage[T]) applyWriteWithEnqueue(item T, revision uint64, needEnqueue bool) bool {
 	s.m.Lock()
 	defer s.m.Unlock()
 
@@ -232,12 +234,14 @@ func (s *MemoryStorage[T]) applyWrite(item T, revision uint64, enqueue bool) boo
 		if current.state != CacheHit {
 			return false
 		}
+
 		order, known := compareSnapshots(item, current.item)
 		if !known {
 			return false
 		}
+
 		if order <= 0 {
-			if enqueue {
+			if needEnqueue {
 				s.Queue.add(current.item)
 			}
 			return true
@@ -246,7 +250,8 @@ func (s *MemoryStorage[T]) applyWrite(item T, revision uint64, enqueue bool) boo
 		return false
 	}
 
-	s.storeEntry(storageEntry[T]{item: item, state: CacheHit}, enqueue)
+	entry := storageEntry[T]{item: item, state: CacheHit}
+	s.storeEntryWithEnqueue(entry, needEnqueue)
 	return true
 }
 
@@ -277,7 +282,7 @@ func (s *MemoryStorage[T]) finishDelete(key resource.ObjectKey, expectedID int) 
 	if entry.state == CacheMiss {
 		return
 	}
-	if entry.state == CacheHit && entry.item.GetDeletionTimestamp() != "" && getObjectID(entry.item) == expectedID {
+	if entry.state == CacheHit && entry.item.GetDeletionTimestamp() != "" && entry.item.GetObjectID() == expectedID {
 		s.deleteEntry(key)
 		return
 	}
@@ -361,35 +366,23 @@ func WithMetricsWorkqueueProvider(mp workqueue.MetricsProvider) StorageOption {
 	}
 }
 
-func getObjectID[T resource.Object[T]](item T) int {
-	if metadata, ok := any(item).(interface{ GetObjectID() int }); ok {
-		return metadata.GetObjectID()
-	}
-	return 0
-}
-
 // compareSnapshots orders two responses for the same database row. Spec updates
 // advance version. Status updates can change DNS records at the same version.
 //
 //	cache A/v2       <- delayed PUT A/v1       keep v2
 //	cache A/v2 10:01 <- delayed PUT A/v2 10:00 keep 10:01
 func compareSnapshots[T resource.Object[T]](incoming, cached T) (order int, known bool) {
-	if id := getObjectID(incoming); id == 0 || id != getObjectID(cached) {
+	if incoming.GetObjectID() != cached.GetObjectID() {
 		return 0, false
 	}
 	if order := cmp.Compare(incoming.GetVersion(), cached.GetVersion()); order != 0 {
 		return order, true
 	}
 
-	type timestamped interface{ GetUpdatedAt() string }
-	left, leftOK := any(incoming).(timestamped)
-	right, rightOK := any(cached).(timestamped)
-	if leftOK && rightOK {
-		a, errA := time.Parse(time.RFC3339Nano, left.GetUpdatedAt())
-		b, errB := time.Parse(time.RFC3339Nano, right.GetUpdatedAt())
-		if errA == nil && errB == nil && !a.Equal(b) {
-			return a.Compare(b), true
-		}
+	incomingTime, incomingErr := time.Parse(time.RFC3339Nano, incoming.GetUpdatedAt())
+	cachedTime, cachedErr := time.Parse(time.RFC3339Nano, cached.GetUpdatedAt())
+	if incomingErr == nil && cachedErr == nil && !incomingTime.Equal(cachedTime) {
+		return incomingTime.Compare(cachedTime), true
 	}
 
 	return 0, reflect.DeepEqual(incoming, cached)

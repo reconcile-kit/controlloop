@@ -126,7 +126,7 @@ func (cl *ControlLoop[T]) Run() {
 			// snapshot to Reconcile. The informer can cache B while A is running.
 			//
 			//	dequeue deleting A -> cache gets B -> finish A using A's ID
-			expectedID := getObjectID(object)
+			expectedID := object.GetObjectID()
 			deleting := object.GetDeletionTimestamp() != ""
 			retryKey := reconcileRetryKey{
 				groupKind: object.GetGK(),
