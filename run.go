@@ -16,11 +16,10 @@ import (
 const defaultReconcileTime = time.Second * 30
 const errorReconcileTime = time.Second * 5
 
-// Run owns the retry for this queue and key. The context value is the
-// object_id the worker received, so a replacement can get its own pass.
-type reconcileRetryKey[T resource.Object[T]] struct {
-	queue *Queue[T]
-	key   resource.ObjectKey
+// Run retries its own resource. The context value is the object_id received by the worker.
+type reconcileRetryKey struct {
+	groupKind resource.GroupKind
+	key       resource.ObjectKey
 }
 
 type ControlLoop[T resource.Object[T]] struct {
@@ -129,7 +128,10 @@ func (cl *ControlLoop[T]) Run() {
 			//	dequeue deleting A -> cache gets B -> finish A using A's ID
 			expectedID := getObjectID(object)
 			deleting := object.GetDeletionTimestamp() != ""
-			retryKey := reconcileRetryKey[T]{queue: cl.Queue, key: name}
+			retryKey := reconcileRetryKey{
+				groupKind: object.GetGK(),
+				key:       name,
+			}
 			reconcileCtx := context.WithValue(ctx, retryKey, expectedID)
 
 			cl.metrics.activeWorkers.Inc()

@@ -151,20 +151,25 @@ func TestControlLoopConflictRefreshQueuesReplacement(t *testing.T) {
 	}
 }
 
-// A parent can write another name in its own queue or the same name in a
-// child's queue. Each child needs its own retry if the conflict GET fails.
+// A child needs its own retry if the conflict GET fails, even when only one
+// part of its group/kind/namespace/name differs from the parent's.
 func TestControlLoopConflictSchedulesChildRetry(t *testing.T) {
 	parent := cacheRaceObject(41, 1)
 	child := cacheRaceObject(42, 1)
 	child.Name = "child"
 	sameName := cacheRaceObject(43, 1)
+	otherNamespace := cacheRaceObject(44, 1)
+	otherNamespace.Namespace = "other"
 	unavailable := errors.New("state manager unavailable")
 	external := &cacheRaceStorage{
 		get:    func() (*cacheRaceResource, bool, error) { return nil, false, unavailable },
 		update: func(*cacheRaceResource) error { return resource.ConflictError },
 	}
 	controller := cacheRaceController(t, external)
-	otherController := cacheRaceController(t, external)
+	otherKind := cacheRaceController(t, external)
+	otherKind.groupKind.Kind = "other-kind"
+	otherGroup := cacheRaceController(t, external)
+	otherGroup.groupKind.Group = "other-group"
 	done := make(chan struct{})
 
 	reconciler := cacheRaceReconciler(func(ctx context.Context, _ *cacheRaceResource) (Result, error) {
@@ -173,14 +178,16 @@ func TestControlLoopConflictSchedulesChildRetry(t *testing.T) {
 			item       *cacheRaceResource
 		}{
 			{controller, child},
-			{otherController, sameName},
+			{controller, otherNamespace},
+			{otherKind, sameName},
+			{otherGroup, sameName},
 		} {
 			err := target.controller.Update(ctx, target.item)
 			if !errors.Is(err, resource.ConflictError) || !errors.Is(err, unavailable) {
 				t.Errorf("child update error = %v, want conflict and GET error", err)
 			}
 			if retries := target.controller.memoryStorage.Queue.queue.NumRequeues(target.item.GetName()); retries != 1 {
-				t.Errorf("child retries = %d, want 1", retries)
+				t.Errorf("child %v %v retries = %d, want 1", target.controller.GetGroupKind(), target.item.GetName(), retries)
 			}
 		}
 		close(done)

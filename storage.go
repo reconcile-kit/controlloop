@@ -185,13 +185,13 @@ func (s *MemoryStorage[T]) deleteEntry(key resource.ObjectKey) {
 	s.Queue.finalize(key)
 }
 
-// applyRead accepts a GET or startup list only while the key stayed unchanged.
+// applyReadWithEnqueue accepts a GET or startup list only while the key stayed unchanged.
 // After deletion the entry is gone. Use the store's last deletion as a
 // conservative check before restoring any absent key from an older snapshot.
 //
 //	GET A starts -> delete A -> create B -> old A arrives -> retry GET
 //	GET 404 starts -> create B -> old 404 arrives -> keep B, retry GET
-func (s *MemoryStorage[T]) applyRead(
+func (s *MemoryStorage[T]) applyReadWithEnqueue(
 	key resource.ObjectKey,
 	revision uint64,
 	item T,
@@ -211,9 +211,10 @@ func (s *MemoryStorage[T]) applyRead(
 
 	if found {
 		s.storeEntry(storageEntry[T]{item: item, state: CacheHit}, enqueue)
-	} else {
-		s.deleteEntry(key)
+		return true
 	}
+
+	s.deleteEntry(key)
 	return true
 }
 

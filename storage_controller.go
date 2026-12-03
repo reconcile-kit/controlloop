@@ -72,7 +72,7 @@ func (s *StorageController[T]) Init(ctx context.Context) error {
 	}
 	for _, item := range items {
 		key := item.GetName()
-		if s.memoryStorage.applyRead(key, revision, item, true, true) {
+		if s.memoryStorage.applyReadWithEnqueue(key, revision, item, true, true) {
 			continue
 		}
 
@@ -84,7 +84,7 @@ func (s *StorageController[T]) Init(ctx context.Context) error {
 }
 
 func (s *StorageController[T]) Receive(ctx context.Context, key resource.ObjectKey) error {
-	_, _, err := s.getRefreshedObject(ctx, key, func(T) bool { return true })
+	_, _, err := s.getRefreshedObjectWithEnqueue(ctx, key, func(T) bool { return true })
 	return err
 }
 
@@ -98,7 +98,7 @@ func (s *StorageController[T]) Remove(ctx context.Context, key resource.ObjectKe
 // RefreshForReconcile reads the current object for this shard from external storage
 // and updates the cache. The worker already holds the queue key.
 func (s *StorageController[T]) RefreshObjectCache(ctx context.Context, key resource.ObjectKey) (T, bool, error) {
-	item, found, err := s.getRefreshedObject(ctx, key, nil)
+	item, found, err := s.getRefreshedObjectWithEnqueue(ctx, key, nil)
 	if found && !s.owns(item) {
 		var zero T
 		return zero, false, nil
@@ -107,10 +107,10 @@ func (s *StorageController[T]) RefreshObjectCache(ctx context.Context, key resou
 	return item, found, err
 }
 
-func (s *StorageController[T]) getRefreshedObject(
+func (s *StorageController[T]) getRefreshedObjectWithEnqueue(
 	ctx context.Context,
 	key resource.ObjectKey,
-	shouldEnqueue func(T) bool,
+	enqueueFunc func(T) bool,
 ) (T, bool, error) {
 	var zero T
 	for {
@@ -125,9 +125,9 @@ func (s *StorageController[T]) getRefreshedObject(
 		}
 		// A delete event for A on this shard can find B on another shard.
 		// A plain Get can return B to its caller. Only local GET results enter the cache.
-		isObjectBelongsToCloop := found && s.owns(item)
-		enqueue := isObjectBelongsToCloop && shouldEnqueue != nil && shouldEnqueue(item)
-		if !s.memoryStorage.applyRead(key, revision, item, isObjectBelongsToCloop, enqueue) {
+		isResourceExistsForCloop := found && s.owns(item)
+		needEnqueue := isResourceExistsForCloop && enqueueFunc != nil && enqueueFunc(item)
+		if !s.memoryStorage.applyReadWithEnqueue(key, revision, item, isResourceExistsForCloop, needEnqueue) {
 			continue
 		}
 		if !found {
@@ -167,7 +167,7 @@ func (s *StorageController[T]) Get(ctx context.Context, key resource.ObjectKey) 
 		return item, true, nil
 	}
 
-	return s.getRefreshedObject(ctx, key, nil)
+	return s.getRefreshedObjectWithEnqueue(ctx, key, nil)
 }
 
 func (s *StorageController[T]) List(ctx context.Context, listOpts resource.ListOpts) (map[resource.ObjectKey]T, error) {
@@ -220,7 +220,10 @@ func (s *StorageController[T]) refreshOnConflict(ctx context.Context, item T, er
 	}
 
 	key := item.GetName()
-	retryKey := reconcileRetryKey[T]{queue: s.memoryStorage.Queue, key: key}
+	retryKey := reconcileRetryKey{
+		groupKind: s.groupKind,
+		key:       key,
+	}
 	expectedID, ownKey := ctx.Value(retryKey).(int)
 	if !ownKey {
 		return errors.Join(err, s.refreshAfterWrite(ctx, item))
@@ -232,7 +235,7 @@ func (s *StorageController[T]) refreshOnConflict(ctx context.Context, item T, er
 	//	PUT A -> 409 -> GET A -> Run retries A with backoff
 	//	PUT A -> 409 -> GET B -> enqueue B
 	s.memoryStorage.requestEntryRefresh(key)
-	_, _, refreshErr := s.getRefreshedObject(ctx, key, func(current T) bool {
+	_, _, refreshErr := s.getRefreshedObjectWithEnqueue(ctx, key, func(current T) bool {
 		return expectedID == 0 || getObjectID(current) != expectedID
 	})
 	return errors.Join(err, refreshErr)
