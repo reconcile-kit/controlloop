@@ -95,12 +95,9 @@ func (s *StorageInformer) currentReceive(ctx context.Context, kind resource.Grou
 	}
 	switch messageType {
 	case resource.MessageTypeUpdate:
-		err := item.Receive(ctx, objectKey)
-		if err != nil {
-			return err
-		}
+		return item.Receive(ctx, objectKey)
 	case resource.MessageTypeDelete:
-		item.Remove(ctx, objectKey)
+		return item.Remove(ctx, objectKey)
 	}
 	return nil
 }

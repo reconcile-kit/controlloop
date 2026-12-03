@@ -4,27 +4,35 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/reconcile-kit/api/resource"
-	"github.com/reconcile-kit/controlloop/assertions"
-	"k8s.io/utils/clock"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/reconcile-kit/api/resource"
+	"github.com/reconcile-kit/controlloop/assertions"
+	"k8s.io/utils/clock"
 )
 
 const defaultReconcileTime = time.Second * 30
 const errorReconcileTime = time.Second * 5
 
+// Run retries its own resource. The context value is the object_id received by the worker.
+type reconcileRetryKey struct {
+	groupKind resource.GroupKind
+	key       resource.ObjectKey
+}
+
 type ControlLoop[T resource.Object[T]] struct {
-	r           Reconcile[T]
-	name        string
-	stopChannel chan struct{}
-	exitChannel chan struct{}
-	l           Logger
-	concurrency int
-	Storage     *MemoryStorage[T]
-	Queue       *Queue[T]
-	metrics     *defaultControllerMetrics
+	r                Reconcile[T]
+	name             string
+	stopChannel      chan struct{}
+	exitChannel      chan struct{}
+	l                Logger
+	concurrency      int
+	Storage          *MemoryStorage[T]
+	Queue            *Queue[T]
+	metrics          *defaultControllerMetrics
+	reconcileStorage ReconcileStorage[T]
 }
 
 func New[T resource.Object[T]](r Reconcile[T], storage ReconcileStorage[T], options ...ClOption) *ControlLoop[T] {
@@ -35,12 +43,13 @@ func New[T resource.Object[T]](r Reconcile[T], storage ReconcileStorage[T], opti
 	t := assertions.TypeOf[T]()
 	memoryStorage := storage.GetMemoryStorage()
 	controlLoop := &ControlLoop[T]{
-		r:           r,
-		name:        t.Name(),
-		stopChannel: make(chan struct{}),
-		exitChannel: make(chan struct{}),
-		Storage:     memoryStorage,
-		Queue:       memoryStorage.Queue,
+		r:                r,
+		name:             t.Name(),
+		stopChannel:      make(chan struct{}),
+		exitChannel:      make(chan struct{}),
+		Storage:          memoryStorage,
+		Queue:            memoryStorage.Queue,
+		reconcileStorage: storage,
 	}
 
 	if currentOptions.logger != nil {
@@ -83,17 +92,23 @@ func (cl *ControlLoop[T]) Run() {
 		r := cl.r
 		ctx := context.Background()
 		for {
-
-			name, object, exit, err := cl.Storage.getLast()
+			name, exit := cl.Queue.get()
 			if exit {
 				return
 			}
+
+			object, exists, err := cl.next(ctx, name)
 			if err != nil {
-				// object already deleted
-				if errors.Is(err, KeyNotExist) {
-					cl.Queue.queue.Done(name)
-					continue
-				}
+				cl.Queue.queue.AddRateLimited(name)
+				cl.metrics.reconcileErrors.Inc()
+				cl.metrics.reconcileTotal.IncLabeled(labelError)
+				cl.l.Error(err.Error())
+				cl.Queue.queue.Done(name)
+				continue
+			}
+			if !exists {
+				cl.Queue.queue.Done(name)
+				continue
 			}
 
 			if stopping.Load() && object.GetKillTimestamp() == "" {
@@ -107,8 +122,20 @@ func (cl *ControlLoop[T]) Run() {
 				continue
 			}
 
+			// Capture which object entered the delete path before handing its mutable
+			// snapshot to Reconcile. The informer can cache B while A is running.
+			//
+			//	dequeue deleting A -> cache gets B -> finish A using A's ID
+			expectedID := object.GetObjectID()
+			deleting := object.GetDeletionTimestamp() != ""
+			retryKey := reconcileRetryKey{
+				groupKind: object.GetGK(),
+				key:       name,
+			}
+			reconcileCtx := context.WithValue(ctx, retryKey, expectedID)
+
 			cl.metrics.activeWorkers.Inc()
-			result, err := cl.reconcile(ctx, r, object)
+			result, err := cl.reconcile(reconcileCtx, r, object)
 			cl.metrics.activeWorkers.Dec()
 
 			switch {
@@ -128,8 +155,8 @@ func (cl *ControlLoop[T]) Run() {
 
 			default:
 				cl.Queue.forget(object.GetName())
-				if object.GetDeletionTimestamp() != "" {
-					cl.Storage.Delete(object.GetName())
+				if deleting {
+					cl.Storage.finishDelete(name, expectedID)
 				} else {
 					cl.Queue.finalize(object.GetName())
 				}
@@ -155,6 +182,24 @@ func (cl *ControlLoop[T]) Run() {
 		go f(wg)
 	}
 	cl.metrics.workerCount.Set(float64(cl.concurrency))
+}
+
+// next refreshes an invalidated entry before handing it to business logic.
+//
+//	PUT(v1) -> 409 -> GET fails -> retry GET -> Reconcile(v2)
+func (cl *ControlLoop[T]) next(ctx context.Context, key resource.ObjectKey) (T, bool, error) {
+	for {
+		entry, tracked := cl.Storage.getEntry(key)
+		if !tracked || entry.state == CacheHit {
+			return entry.item, tracked, nil
+		}
+
+		_, found, err := cl.reconcileStorage.RefreshObjectCache(ctx, key)
+		if err != nil || !found {
+			var zero T
+			return zero, false, err
+		}
+	}
 }
 
 func (cl *ControlLoop[T]) Stop() {
